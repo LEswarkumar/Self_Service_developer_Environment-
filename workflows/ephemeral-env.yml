@@ -1,0 +1,110 @@
+name: Ephemeral Environment Lifecycle
+
+on:
+  pull_request:
+    types: [opened, synchronize, closed, reopened]
+  schedule:
+    - cron: "*/30 * * * *" # Automatic TTL cleanup every 30 mins
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [create, destroy]
+      env_id:
+        type: string
+        required: true
+      ttl_hours:
+        type: string
+        default: "24"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  provision-or-update:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' || (github.event_name == 'workflow_dispatch' && inputs.action == 'create')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set environment metadata
+        id: meta
+        run: |
+          ENV_ID="${{ github.event.pull_request && format('pr-{0}', github.event.pull_request.number) || inputs.env_id }}"
+          TTL="${{ inputs.ttl_hours || '24' }}"
+          EXPIRES_AT=$(date -u -d "+${TTL} hours" +"%Y-%m-%dT%H:%M:%SZ")
+          HOST="${ENV_ID}.preview.example.com"
+          echo "env_id=$ENV_ID" >> $GITHUB_OUTPUT
+          echo "ttl=$TTL" >> $GITHUB_OUTPUT
+          echo "expires_at=$EXPIRES_AT" >> $GITHUB_OUTPUT
+          echo "host=$HOST" >> $GITHUB_OUTPUT
+      - name: Terraform Apply (Namespace & Metadata)
+        run: |
+          terraform -chdir=infra/ephemeral init -input=false
+          terraform -chdir=infra/ephemeral apply -auto-approve \
+            -var="env_id=${{ steps.meta.outputs.env_id }}" \
+            -var="owner=${{ github.actor }}" \
+            -var="cost_center=eng-platform" \
+            -var="ttl_hours=${{ steps.meta.outputs.ttl }}" \
+            -var="expires_at=${{ steps.meta.outputs.expires_at }}"
+      - name: Helm Deploy App
+        run: |
+          helm upgrade --install "app-${{ steps.meta.outputs.env_id }}" charts/app \
+            --namespace "ephemeral-${{ steps.meta.outputs.env_id }}" \
+            -f charts/app/values-ephemeral.yaml \
+            --set image.tag="sha-${{ github.sha }}" \
+            --set ingress.hosts[0].host="${{ steps.meta.outputs.host }}" \
+            --wait --timeout 5m
+      - name: Comment PR with Preview URL
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = [
+              `### Ephemeral Environment Ready`,
+              `- **URL:** https://${{ steps.meta.outputs.host }}`,
+              `- **Namespace:** ephemeral-${{ steps.meta.outputs.env_id }}`,
+              `- **Expires At (UTC):** ${{ steps.meta.outputs.expires_at }}`,
+              `- **Auto-Cleanup:** Enabled`
+            ].join('\n');
+            github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  destroy-on-close:
+    if: (github.event_name == 'pull_request' && github.event.action == 'closed') || (github.event_name == 'workflow_dispatch' && inputs.action == 'destroy')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Destroy Environment
+        run: |
+          ENV_ID="${{ github.event.pull_request && format('pr-{0}', github.event.pull_request.number) || inputs.env_id }}"
+          helm uninstall "app-${ENV_ID}" --namespace "ephemeral-${ENV_ID}" --ignore-not-found || true
+          terraform -chdir=infra/ephemeral init -input=false
+          terraform -chdir=infra/ephemeral destroy -auto-approve \
+            -var="env_id=${ENV_ID}" \
+            -var="owner=${{ github.actor }}" \
+            -var="cost_center=eng-platform" \
+            -var="expires_at=1970-01-01T00:00:00Z" || true
+
+  ttl-cleanup:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reaper Expired Ephemeral Environments
+        run: |
+          NOW_EPOCH=$(date -u +%s)
+          for ns in $(kubectl get ns -l env-type=ephemeral -o jsonpath='{.items[*].metadata.name}'); do
+            EXP=$(kubectl get ns "$ns" -o jsonpath='{.metadata.annotations.expires-at}')
+            [ -z "$EXP" ] && continue
+            EXP_EPOCH=$(date -u -d "$EXP" +%s 2>/dev/null || echo 0)
+            if [ "$NOW_EPOCH" -ge "$EXP_EPOCH" ]; then
+              echo "Destroying expired namespace: $ns (expired at $EXP)"
+              ENV_ID="${ns#ephemeral-}"
+              helm uninstall "app-${ENV_ID}" --namespace "$ns" --ignore-not-found || true
+              kubectl delete ns "$ns" --wait=false
+            fi
+          done
